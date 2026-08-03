@@ -1,0 +1,66 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!--
+  STAGED, NOT auto-installed. This is a template: substitute __NEO_REPO_ROOT__ with the absolute path of
+  a HOST checkout, then follow README.md to install it as a per-user LaunchAgent.
+
+  Why launchd rather than an in-process interval or an orchestrator task: the deployment authority has
+  to live OUTSIDE the set it updates. An interval loop inside a process that the update itself replaces
+  cannot finish the job it started, and the orchestrator's container bridge is frozen to `restart` for
+  exactly that reason. launchd is host-level, survives the containers being recreated, and survives a
+  reboot.
+
+  NEO_AUTO_UPDATE_ENABLED is the kill switch and it lives HERE, in the invoker — never in the plane's
+  own config tree, which the update replaces. `launchctl unload` is the other half of the switch, and
+  it works even when the plane is wedged.
+
+  RunAtLoad is false: it fires on the schedule only, never at load or boot. A boot-time update races
+  the very stack it is trying to update.
+
+  The hour is deliberately not "on the hour" and deliberately not frequent. `dev` takes routine
+  chore(data) commits, so a tight interval keyed to branch movement rebuilds the plane against churn.
+  Treat this schedule as a starting point, not a contract — admissibility (which cohorts a plane may
+  take at all) is a separate gate this caller consumes rather than defines.
+-->
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>com.neomjs.auto-update</string>
+
+    <key>ProgramArguments</key>
+    <array>
+        <string>/usr/bin/env</string>
+        <string>node</string>
+        <string>ai/scripts/lifecycle/auto-update/autoUpdateRunner.mjs</string>
+    </array>
+
+    <key>WorkingDirectory</key>
+    <string>__NEO_REPO_ROOT__</string>
+
+    <key>EnvironmentVariables</key>
+    <dict>
+        <key>NEO_AUTO_UPDATE_ENABLED</key>
+        <string>true</string>
+    </dict>
+
+    <key>StartCalendarInterval</key>
+    <dict>
+        <key>Hour</key>
+        <integer>4</integer>
+        <key>Minute</key>
+        <integer>23</integer>
+    </dict>
+
+    <key>RunAtLoad</key>
+    <false/>
+
+    <key>StandardOutPath</key>
+    <string>__NEO_REPO_ROOT__/.neo-ai-data/auto-update/logs/launchd.out.log</string>
+
+    <key>StandardErrorPath</key>
+    <string>__NEO_REPO_ROOT__/.neo-ai-data/auto-update/logs/launchd.err.log</string>
+
+    <key>ProcessType</key>
+    <string>Background</string>
+</dict>
+</plist>
