@@ -629,9 +629,19 @@ class Container extends BaseContainer {
             me._activeIndex = activeIndex - 1;
             cardContainer.layout._activeIndex = activeIndex - 1
         } else if (index === activeIndex) {
+            // Removing the ACTIVE tab hands activation to the previous sibling — except at index 0,
+            // where there is no previous sibling and the survivor takes over position 0. Decrementing
+            // blindly yields -1, an index no item can ever match: the survivor then fails
+            // `isActiveIndex` in the card layout, so the `delete vdom.removeDom` that would reveal it
+            // never runs and its marker from being the inactive sibling is stranded. The result is a
+            // rendered tab header over an absent card body, and it is stable rather than transient
+            // because `afterSetActiveIndex` short-circuits on `value > -1` — no reconciliation, no
+            // `updateTabButtons`, no event. -1 stays correct only when nothing remains to activate.
+            const nextIndex = cardContainer.items.length > 0 ? Math.max(0, activeIndex - 1) : -1;
+
             if (silent) {
-                me._activeIndex = activeIndex - 1;
-                cardContainer.layout._activeIndex = activeIndex - 1;
+                me._activeIndex = nextIndex;
+                cardContainer.layout._activeIndex = nextIndex;
 
                 // Atomic cross-parent moves defer their one DOM commit to the closest common parent.
                 // Keep both card visibility and tab pressed-state inside that same silent transaction.
@@ -640,7 +650,7 @@ class Container extends BaseContainer {
                 });
                 me.updateTabButtons(true)
             } else {
-                me.activeIndex = activeIndex - 1
+                me.activeIndex = nextIndex
             }
         }
 
