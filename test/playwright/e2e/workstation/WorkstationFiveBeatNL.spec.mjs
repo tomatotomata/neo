@@ -947,8 +947,9 @@ test.describe('Workstation — the five-beat multi-window journey', () => {
             })),
             box      = await page.locator('.workstation-dock-host').boundingBox(),
             session = await page.context().newCDPSession(page),
-            frames  = [],
-            acks    = [];
+            frames    = [],
+            frameMeta = [],
+            acks      = [];
         let resolveFirstFrame;
 
         expect(box, 'the dock host must expose a measurable compositor region').toBeTruthy();
@@ -959,8 +960,18 @@ test.describe('Workstation — the five-beat multi-window journey', () => {
             resolveFirstFrame = resolve
         });
 
+        // Metadata is kept in a PARALLEL array rather than folded into `frames`, so the in-page entropy
+        // measurement below is byte-for-byte unchanged. That matters more than tidiness here: this defect is
+        // pacing-dependent — green spec-paced, red film-paced — so an instrument that alters the capture path
+        // can make the finding disappear and read as fixed. Index alignment holds by construction because
+        // both pushes happen in this one synchronous callback.
+        //
+        // CDP already sends this and it was being discarded. `deviceWidth`/`deviceHeight` change frame to
+        // frame during a resize gesture, so the stream we already collect carries the whole resize
+        // trajectory — which classifies a cleared frame without any DOM round-trip racing the frames.
         session.on('Page.screencastFrame', frame => {
             frames.push(frame.data);
+            frameMeta.push(frame.metadata);
             resolveFirstFrame?.();
             resolveFirstFrame = null;
             acks.push(session.send('Page.screencastFrameAck', {sessionId: frame.sessionId})
@@ -1106,11 +1117,100 @@ test.describe('Workstation — the five-beat multi-window journey', () => {
 
         return {
             baselineEntropy,
-            frameCount: actionFrames.length,
-            frames    : actionFrames,
+            frameCount  : actionFrames.length,
+            frames      : actionFrames,
             minEntropy,
             minFrameIndex,
+            presentation: classifyPresentation(frameMeta, minFrameIndex),
             result
+        }
+    }
+
+    /**
+     * @summary Classifies WHERE in the resize trajectory the lowest-entropy frame landed.
+     *
+     * The entropy oracle is a DETECTOR: it proves a cleared frame occurred and gives its index. It cannot say
+     * whether the body was unpainted, cleared by projection, or a compositing artifact — nothing was captured
+     * alongside the frame. This reads the screencast metadata that was already arriving and being thrown away,
+     * which splits those hypotheses without a DOM round-trip:
+     *
+     *   dimensions still CHANGING at the cleared frame -> a paint/reflow gap inside the resize sequence
+     *   dimensions already STABLE                      -> not resize-reflow; projection or compositing
+     *   the cleared frame sits ON a dimension step      -> boundary handling rather than steady state
+     *
+     * The frame's own bytes remain the evidence of the clear; this names the moment so a repair has a seam.
+     *
+     * @param {Object[]} meta Per-frame `Page.screencastFrame` metadata, index-aligned with the frames.
+     * @param {Number} minFrameIndex Index of the lowest-entropy frame WITHIN the action frames.
+     * @returns {Object} `{classification, reason, atStep, timestamp, dimensions, neighbours}`
+     */
+    function classifyPresentation(meta, minFrameIndex) {
+        // `meta` includes the baseline frame that `entropies.shift()` removed, so the action-frame index is
+        // offset by one. Getting this wrong would name the neighbour of the real frame — a confidently wrong
+        // owner, which is worse than no classification.
+        const index = minFrameIndex + 1,
+              at    = meta[index];
+
+        if (!at) {
+            return {classification: 'unclassifiable', reason: `no screencast metadata at frame ${index}`}
+        }
+
+        // `timestamp` is OPTIONAL in ScreencastFrameMetadata (protocol.d.ts: "Frame swap timestamp"). Absent,
+        // correlation must REFUSE rather than fall back to frame index: frames arrive at variable intervals
+        // and under film pacing that variance is the independent variable, so index-as-clock would silently
+        // mis-pair and produce a confident wrong answer. Unclassifiable must never read as classified.
+        if (typeof at.timestamp !== 'number') {
+            return {
+                classification: 'unclassifiable',
+                reason        : 'screencast metadata carries no frame-swap timestamp; refusing to correlate by ' +
+                                'frame index, which is not a clock under variable-interval capture'
+            }
+        }
+
+        const dimensionsOf = entry => entry && `${entry.deviceWidth}x${entry.deviceHeight}`,
+              current      = dimensionsOf(at),
+              distinct     = new Set(meta.filter(Boolean).map(dimensionsOf));
+
+        // THE POSITIVE CONTROL, and it is load-bearing rather than defensive. `deviceWidth`/`deviceHeight` are
+        // the DEVICE SCREEN in DIP, and scene 1's resize beat is `resizeSplit` on `split-main` — an IN-PAGE
+        // split-pane resize. The device screen does not move for that, so this metadata is constant by
+        // construction and a "stable" reading is an artifact of measuring the wrong subject.
+        //
+        // Measured on the red run: ONE distinct pair (1200x1531) across every frame. Without this guard the
+        // classifier reported `dimensions-stable -> projection or compositing owns it`, which would have
+        // falsified two candidate families on no evidence at all. A field existing in the protocol is not the
+        // same as that field being the right SUBJECT for the action under test.
+        //
+        // The trajectory signal for an in-page resize lives in the split's own geometry — DOM box or app
+        // worker state — not in screencast metadata. That is what the ticket's original triplet AC asked for.
+        if (distinct.size < 2) {
+            return {
+                classification: 'unclassifiable',
+                reason        : `screencast device dimensions never varied across ${meta.length} frame(s) ` +
+                                `(always ${current}) — this beat resizes an in-page split, which does not move ` +
+                                'the device screen, so this metadata cannot classify it. The trajectory must ' +
+                                'come from the split geometry (DOM box or worker truth) instead.',
+                timestamp             : at.timestamp,
+                dimensions            : current,
+                distinctDimensionCount: distinct.size
+            }
+        }
+
+        const previous = dimensionsOf(meta[index - 1]),
+              next     = dimensionsOf(meta[index + 1]),
+              changing = (previous && previous !== current) || (next && next !== current);
+
+        return {
+            classification: changing ? 'resize-reflow-window' : 'dimensions-stable',
+            reason        : changing
+                ? 'the cleared frame landed while captured dimensions were still changing — a paint/reflow gap ' +
+                  'inside the resize sequence'
+                : 'the cleared frame landed while captured dimensions were already stable, and dimensions DID ' +
+                  'vary elsewhere in this capture — so the stability is a real observation, not an artifact',
+            atStep    : Boolean(previous && previous !== current),
+            timestamp : at.timestamp,
+            dimensions: current,
+            neighbours: {previous, next}
         }
     }
 
@@ -1137,6 +1237,7 @@ test.describe('Workstation — the five-beat multi-window journey', () => {
             label,
             minEntropy     : continuity.minEntropy,
             minFrameIndex  : continuity.minFrameIndex,
+            presentation   : continuity.presentation,
             ...receipt
         }));
 
@@ -1149,6 +1250,14 @@ test.describe('Workstation — the five-beat multi-window journey', () => {
             await testInfo.attach(`${label}-minimum-entropy-frame`, {
                 body       : Buffer.from(continuity.frames[continuity.minFrameIndex], 'base64'),
                 contentType: 'image/jpeg'
+            });
+
+            // The frame proves a clear happened; this names WHERE in the resize trajectory it happened, which
+            // is what points at a seam. Attached beside the frame so a red run archives both halves of the
+            // receipt rather than an image someone has to re-derive the context for.
+            await testInfo.attach(`${label}-presentation-classification`, {
+                body       : Buffer.from(JSON.stringify(continuity.presentation, null, 2)),
+                contentType: 'application/json'
             })
         }
 
@@ -1156,8 +1265,19 @@ test.describe('Workstation — the five-beat multi-window journey', () => {
             expect(continuity.minEntropy,
                 `${label} red control must expose the confirmed cleared-body frame`).toBeLessThan(entropyFloor)
         } else {
+            const presentation = continuity.presentation || {},
+                  // Only render a trajectory when one was actually derived. The unclassifiable branch has no
+                  // neighbours by design, and interpolating them printed `undefined -> 1200x1531 -> undefined`,
+                  // which reads as a broken instrument rather than as a refusal to classify — the opposite of
+                  // what a fail-closed message is for.
+                  trajectory   = presentation.neighbours
+                      ? ` dimensions ${presentation.neighbours.previous} -> ${presentation.dimensions} -> ${presentation.neighbours.next}`
+                      : '';
+
             expect(continuity.minEntropy,
-                `${label} must not present a cleared dense workspace body`).toBeGreaterThanOrEqual(entropyFloor)
+                `${label} must not present a cleared dense workspace body — ` +
+                `presentation: ${presentation.classification} (${presentation.reason})${trajectory}`
+            ).toBeGreaterThanOrEqual(entropyFloor)
         }
     }
 
